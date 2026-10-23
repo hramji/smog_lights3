@@ -37,6 +37,11 @@ def resolve_language(text: str, mode: str, default_lang: str, hint: Any = None) 
 
 def score_cells(cells: List[Tuple[Dict[str, Any], str, Any]], opts: Dict[str, Any]) -> pd.DataFrame:
     """cells: (id columns, text, language hint). Returns one row per cell."""
+    if opts["mode"] == AUTO and "detector_warm" not in st.session_state:
+        # lingua loads its language models on first use (~15 s on a fresh server)
+        with st.spinner("Loading the language detector (first run only, ~15 seconds)…"):
+            rc.detect_language("warm up the detector")
+        st.session_state["detector_warm"] = True
     rows = []
     bar = st.progress(0.0, text="Scoring…") if len(cells) > 20 else None
     for i, (ids, text, hint) in enumerate(cells):
