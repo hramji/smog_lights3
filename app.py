@@ -48,7 +48,8 @@ def score_cells(cells: List[Tuple[Dict[str, Any], str, Any]], opts: Dict[str, An
         lang = resolve_language(text, opts["mode"], opts["default_lang"], hint)
         metrics = rc.score_text(text, lang["language"], opts["strip_md"], opts["legacy"],
                                 headline=opts["headlines"].get(lang["language"]),
-                                ignore_short_sentences=opts["ignore_short"])
+                                ignore_short_sentences=opts["ignore_short"],
+                                target_grade=opts["target_grade"])
         preview = " ".join(str(text).split())
         rows.append({**ids, "text_preview": preview[:80] + ("…" if len(preview) > 80 else ""), **lang, **metrics})
         if bar and (i % 10 == 0 or i == len(cells) - 1):
@@ -60,13 +61,19 @@ def score_cells(cells: List[Tuple[Dict[str, Any], str, Any]], opts: Dict[str, An
                                           "detected_language", "detection_confidence"]
     return df[rc.ordered_columns(list(df.columns), leading)]
 
+def _mean(s: pd.Series) -> float:
+    # Columns can mix numbers / booleans with blanks (e.g. a language without a grade)
+    return pd.to_numeric(s.dropna().astype(float), errors="coerce").mean()
+
 def summarize(df: pd.DataFrame, by: List[str]) -> pd.DataFrame:
     g = df.groupby(by + ["headline_metric"], dropna=False)
     out = g.agg(cells=("headline_score_processed", "size"),
                 mean_headline_processed=("headline_score_processed", "mean"),
                 mean_headline_unprocessed=("headline_score_unprocessed", "mean"),
                 mean_difficulty_level_processed=("difficulty_level_processed", "mean"),
-                mean_consensus_level_processed=("consensus_level_processed", "mean")).reset_index()
+                mean_consensus_level_processed=("consensus_level_processed", "mean"),
+                mean_grade_processed=("headline_grade_processed", _mean),
+                share_meeting_target_processed=("meets_target_processed", _mean)).reset_index()
     out.insert(0, "language_name", out["language"].map(lambda c: rc.LANGUAGES[c].name))
     return out.round(2)
 
@@ -103,8 +110,9 @@ def render_results(key: str, file_stem: str, extra_sheets: Optional[Dict[str, pd
         st.info(f"{n} cell(s) were too short or ambiguous to detect and used the default language "
                 f"(language_source = 'fallback').")
 
-    st.markdown("**Summary** (headline score = the chosen formula for each language; "
-                "consensus level = median 1–5 level across that language's formulas)")
+    st.markdown("**Summary** (headline score = the chosen formula for each language; grade = its "
+                "US grade equivalent; share meeting target = fraction of cells at or below the "
+                "target grade; consensus level = median 1–5 level across that language's formulas)")
     st.dataframe(summary, width="stretch", hide_index=True)
     st.markdown("**Per-cell results**")
     st.dataframe(df, width="stretch", hide_index=True)
@@ -147,12 +155,19 @@ with st.sidebar:
     st.divider()
     strip_md = st.checkbox("Strip Markdown (**bold**, _italics_, # headings, links)", value=True)
     st.caption("Every metric is computed twice: *_unprocessed* (raw) and *_processed* "
-               "(bullets, numbered lists and headings get a trailing period so each counts as a sentence).")
+               "(every line without end punctuation — bullets, numbered lists, headings — gets a "
+               "full stop so each counts as a sentence).")
     count_short = st.checkbox(
         "Count 1–2 word sentences", value=False,
         help="textstat does not count sentences of two words or fewer (e.g. a bullet like "
              "'Drink water.'), although their words still count, which makes text look harder. "
              "Off = textstat's behaviour, matching earlier results.")
+
+    target_grade = st.number_input(
+        "Target grade level", min_value=1, max_value=16, value=6, step=1,
+        help="`meets_target` is true when the headline formula's grade equivalent is at or "
+             "below this grade. Patient materials are commonly aimed at 6th grade or below. "
+             "Flesch-family scores are converted with Flesch's table (80+ ≈ 6th grade or below).")
 
     st.divider()
     st.subheader("Formulas")
@@ -177,7 +192,7 @@ with st.sidebar:
             for m in rc.METRICS if m.formula]), hide_index=True, width="stretch")
 
 opts = {"mode": mode, "default_lang": default_lang, "strip_md": strip_md, "legacy": legacy,
-        "headlines": headlines, "ignore_short": not count_short}
+        "headlines": headlines, "ignore_short": not count_short, "target_grade": target_grade}
 
 @st.cache_resource(show_spinner="Downloading the English syllable dictionary…")
 def english_dictionary_ready() -> bool:
@@ -267,6 +282,8 @@ with file_tab:
                         for j, (src, suffix) in enumerate([("language", "language"),
                                                            ("headline_metric", "headline metric"),
                                                            ("headline_score_processed", "headline score"),
+                                                           ("headline_grade_processed", "grade"),
+                                                           ("meets_target_processed", "meets target"),
                                                            ("difficulty_processed", "difficulty"),
                                                            ("consensus_level_processed", "consensus level")]):
                             annotated.insert(pos + j, f"{c} | {suffix}", part[src].reindex(annotated.index))
