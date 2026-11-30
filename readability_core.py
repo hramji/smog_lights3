@@ -29,8 +29,8 @@ class Language:
 
 LANGUAGES: Dict[str, Language] = {l.code: l for l in [
     Language("en", "English", "smog_index", lingua="ENGLISH"),
-    Language("es", "Spanish", "szigriszt_pazos", lingua="SPANISH"),
-    Language("de", "German", "flesch_reading_ease", lingua="GERMAN"),
+    Language("es", "Spanish", "sol", lingua="SPANISH"),
+    Language("de", "German", "smog_de", lingua="GERMAN"),
     Language("fr", "French", "flesch_reading_ease", lingua="FRENCH"),
     Language("it", "Italian", "gulpease_index", lingua="ITALIAN"),
     Language("nl", "Dutch", "flesch_reading_ease", lingua="DUTCH"),
@@ -149,7 +149,7 @@ _TERMINATORS = {
     "。": ". ", "．": ". ", "！": "! ", "？": "? ",   # CJK full-width
     "؟": "? ", "۔": ". ",                             # Arabic / Urdu
     "।": ". ", "॥": ". ",                             # Devanagari danda
-    "።": ". ", ";": "? ",                        # Ethiopic, Greek question mark
+    "።": ". ", ";": "? ",                        # Ethiopic, Greek question mark
     "…": "...",
 }
 _TERM_RE = re.compile("|".join(map(re.escape, _TERMINATORS)))
@@ -182,13 +182,16 @@ def clean_text(s: Any, strip_markdown: bool) -> str:
     s = re.sub(r"\n\s+", "\n", s)
     return s.strip()
 
+_CONTINUES_RE = re.compile(r"[:;,][\s*_\"'”’»)\]]*$")
+
 def normalize_structure(text: str) -> str:
-    """Give bullet, numbered-list and heading lines terminal punctuation so each
-    counts as its own sentence instead of merging with the next line."""
+    """Give every line without terminal punctuation a full stop — bullets, numbered
+    lists, markdown / bold / plain-text headings — so each counts as its own sentence
+    instead of running into the next line. Lines ending in : ; , continue."""
     out = []
     for ln in str(text).splitlines():
         s = ln.rstrip()
-        if (_BULLET_RE.match(s) or _HEADING_RE.match(s)) and not _ENDS_TERMINAL_RE.search(s):
+        if re.search(r"\w", s) and not _ENDS_TERMINAL_RE.search(s) and not _CONTINUES_RE.search(s):
             s += "."
         out.append(s)
     return "\n".join(out)
@@ -200,6 +203,84 @@ def prepare_variants(raw: Any, strip_markdown: bool) -> Dict[str, str]:
         "unprocessed": clean_text(raw, strip_markdown),
         "processed": clean_text(normalize_structure(raw), strip_markdown),
     }
+
+# ----------------- Syllables -----------------
+# textstat counts syllables outside English with pyphen hyphenation dictionaries.
+# Hyphenation rules never split two adjacent vowels or leave one letter alone, so
+# día, idea, été, Abend come out a syllable short and text looks easier than it is.
+# Spanish, French and German spelling is regular enough to count vowel nuclei.
+
+_ES_STRONG = set("aeoáéóàèò")
+_ES_ACCENTED_WEAK = set("íú")   # always form a hiatus
+
+def _syllables_es(word: str) -> int:
+    w = word.lower()
+    w = re.sub(r"(?<=[qg])u(?=[eiéí])", "", w)     # silent u in que/qui/gue/gui
+    w = w.replace("h", "")                          # h never separates a diphthong
+    w = re.sub(r"y(?![aeiouáéíóúü])", "i", w)       # final / pre-consonant y is a vowel
+    count, prev = 0, None
+    for ch in w:
+        if ch in "aeiouáéíóúüàèò":
+            if prev is None:
+                count += 1
+            elif (prev in _ES_STRONG and ch in _ES_STRONG) or prev in _ES_ACCENTED_WEAK \
+                    or ch in _ES_ACCENTED_WEAK:
+                count += 1                          # hiatus: a new syllable
+            prev = ch
+        else:
+            prev = None
+    return max(1, count)
+
+_FR_VOWELS = "aeiouyàâäéèêëîïôöùûüœæ"
+
+def _syllables_fr(word: str) -> int:
+    # The convention of French readability tools: count vowel groups, but not a
+    # mute final e / es after a consonant (vo-tre = 1, ma-la-die = 3, i-dée = 2).
+    # Other mute e's still count (trai-te-ment = 3), and so does every -ent.
+    w = word.lower().replace("œ", "oe").replace("æ", "ae")
+    w = re.sub(r"(?<=q)u", "", w)                   # silent u in qu
+    w = re.sub(r"(?<=g)u(?=[eiéèêy])", "", w)       # silent u in gue/gui
+    w = re.sub(r"(?<=[aeiou])y(?=[aeiouéè])", "i|i", w)   # vo-ya-ger, mo-yen
+    w = re.sub(r"(?<=[^aeiouyàâäéèêëîïôöùûü|])es?$", "", w)
+    count, prev = 0, None
+    for ch in w:
+        if ch in _FR_VOWELS:
+            # é and diaeresis vowels start a new syllable after another vowel (ré-a, na-ïf),
+            # except the mute e of -ée (i-dée)
+            if prev is None or ch in "éëïü" or (prev == "é" and ch != "e"):
+                count += 1
+            prev = ch
+        else:
+            prev = None
+    return max(1, count)
+
+_DE_DIGRAPHS = {"ai", "au", "äu", "ei", "eu", "ie", "ey", "ay", "aa", "ee", "oo"}
+
+def _syllables_de(word: str) -> int:
+    w = word.lower()
+    w = re.sub(r"i(?=e(?:nt|nz|ns?$))", "i|", w)    # Pa-ti-ent, Fe-ri-en: ie as two syllables
+    w = re.sub(r"(?:(?<=[^s]t)|(?<=ff))e(?=in(?:e|en|s)?$)", "e|", w)  # Pro-te-in, Kof-fe-in
+    count, prev = 0, None
+    for ch in w:
+        if ch in "aeiouyäöü":
+            if prev is None or prev + ch not in _DE_DIGRAPHS:
+                count += 1
+                prev = ch
+            else:
+                prev = None                         # a digraph closes the nucleus
+        else:
+            prev = None
+    return max(1, count)
+
+_RULE_SYLLABLES = {"es": _syllables_es, "fr": _syllables_fr, "de": _syllables_de}
+
+def count_word_syllables(word: str, lang: str) -> int:
+    """Syllables in one word: rule-based for es/fr/de, textstat (cmudict, then
+    pyphen) for every other language."""
+    fn = _RULE_SYLLABLES.get(lang)
+    if fn and re.search(r"[^\W\d_]", word):
+        return fn(word)
+    return get_engine(lang).syllable_count(word)
 
 # ----------------- Counts -----------------
 _SENTENCE_RE = re.compile(r"\b[^.!?]+[.!?]*", re.UNICODE)
@@ -225,12 +306,22 @@ class Counts:
     @property
     def asw(self) -> float: return self.syllables / self.words      # syllables per word
 
+# Periods that do not end a sentence: decimals and common abbreviations. "etc." and
+# Spanish "no." are left out on purpose — they usually do end one.
+_NOT_A_STOP_RE = re.compile(
+    r"\d[.,]\d"                                                    # 2.5 / 2,5
+    r"|\b(?:e\.g|i\.e|z\. ?B|d\. ?h|u\. ?a|p\. ?ej|p\. ?ex)\."     # e.g. z. B. p. ej.
+    r"|\b(?:vs|ca|cf|Dr|Dra|Mr|Mrs|Ms|Mme|Sr|Sra|usw|evtl|ggf|bzw|sog|inkl|Nr|approx|aprox|env)\."
+    r"|\b(?:[A-Z]\. ?){2,}",                                       # U.S., EE. UU.
+    re.IGNORECASE)
+
 def count_sentences(text: str, ignore_short: bool) -> int:
-    """textstat's splitter. With ignore_short (textstat's own behaviour) sentences of
-    ≤2 words are not counted — though their words still are."""
+    """textstat's splitter, after removing the periods of decimals and abbreviations.
+    With ignore_short (textstat's own behaviour) sentences of ≤2 words are not
+    counted — though their words still are."""
     if not text:
         return 0
-    parts = _SENTENCE_RE.findall(text)
+    parts = _SENTENCE_RE.findall(_NOT_A_STOP_RE.sub(lambda m: m.group(0).replace(".", ""), text))
     if ignore_short:
         return max(1, len(parts) - sum(1 for p in parts if len(_words(p)) <= 2))
     return max(1, len(parts))
@@ -243,7 +334,7 @@ def _words(text: str) -> List[str]:
 def get_counts(text: str, lang: str, ignore_short: bool) -> Counts:
     eng = get_engine(lang)
     words = _words(text)
-    syl = tuple(eng.syllable_count(w) for w in words) if has_syllable_support(lang) else None
+    syl = tuple(count_word_syllables(w, lang) for w in words) if has_syllable_support(lang) else None
     return Counts(
         words=len(words),
         sentences=count_sentences(text, ignore_short),
@@ -285,6 +376,14 @@ def _fkgl(c: Counts, t: str, lang: str, e) -> float:
 
 def _smog(c, t, lang, e):
     return 1.0430 * math.sqrt(c.at_least(3) * 30 / c.sentences) + 3.1291
+
+def _sol(c, t, lang, e):
+    # Contreras et al. 1999: SMOG of the Spanish text converted to an English grade
+    return -2.51 + 0.74 * _smog(c, t, lang, e)
+
+def _smog_de(c, t, lang, e):
+    # Bamberger & Vanecek 1984: SMOG adapted to German, gives a school grade
+    return math.sqrt(c.at_least(3) * 30 / c.sentences) - 2
 
 def _coleman_liau(c, t, lang, e):
     # textstat uses 0.058; Coleman & Liau (1975) give 0.0588
@@ -415,6 +514,8 @@ EN = _l("en")
 ES = _l("es")
 METRICS: List[Metric] = [
     Metric("smog_index", "SMOG", _smog, EN, True, True, "grade"),
+    Metric("sol", "SOL (SMOG for Spanish)", _sol, ES, True, False, "grade"),
+    Metric("smog_de", "SMOG-de (SMOG for German)", _smog_de, _l("de"), True, False, "grade"),
     Metric("flesch_reading_ease", "Flesch Reading Ease (language-adapted)", _flesch,
            frozenset(FLESCH), True, True, "flesch"),
     Metric("flesch_kincaid_grade", "Flesch-Kincaid Grade (language-adapted)", _fkgl,
@@ -468,6 +569,8 @@ METRICS: List[Metric] = [
 # Source and audit status for each formula (details in FORMULAS.md)
 REFERENCES: Dict[str, Tuple[str, str]] = {
     "smog_index": ("McLaughlin 1969", "✓ matches source"),
+    "sol": ("Contreras et al. 1999", "new; coefficients agree across three independent sources"),
+    "smog_de": ("Bamberger & Vanecek 1984", "new; checked against quanteda's implementation"),
     "flesch_reading_ease": ("Flesch 1948; de Amstad 1978; fr Kandel & Moles 1958; it Franchina & Vacca 1986; "
                             "nl Douma 1960; pt Martins et al. 1996; ru Oborneva 2006", "✓ matches source"),
     "flesch_kincaid_grade": ("Kincaid et al. 1975; ru Oborneva 2006", "✓ — Russian now uses Oborneva's coefficients"),
@@ -569,13 +672,31 @@ def difficulty_band(scale: Optional[str], score: Optional[float]) -> Tuple[Optio
             return level, label
     return None, None
 
+# ----------------- Grade equivalents -----------------
+# Flesch's (1949) table: reading ease band -> highest school grade it corresponds to.
+# Kandel & Moles, Amstad, Douma etc. were calibrated to give the same values as
+# English Flesch on equivalent texts, so the table is applied to them as well.
+_FLESCH_GRADES = [(90, 5), (80, 6), (70, 7), (60, 9), (50, 12), (30, 16), (-_INF, 17)]
+
+def grade_equivalent(metric: Optional[str], score: Optional[float]) -> Optional[float]:
+    """US grade for a headline score: grade formulas as they are, Flesch-family
+    reading ease via Flesch's table, None for scales without a grade mapping."""
+    if metric is None or score is None:
+        return None
+    if METRICS_BY_KEY[metric].scale == "grade":
+        return score
+    if metric == "flesch_reading_ease":
+        return next(g for threshold, g in _FLESCH_GRADES if score >= threshold)
+    return None
+
 # ----------------- Scoring -----------------
 def _num(v: Any) -> Any:
     return round(float(v), 3) if isinstance(v, float) else v
 
 @lru_cache(maxsize=20000)
 def _score_cached(raw: str, lang: str, strip_markdown: bool, include_legacy: bool,
-                  headline: Optional[str], ignore_short: bool) -> Tuple[Tuple[str, Any], ...]:
+                  headline: Optional[str], ignore_short: bool,
+                  target_grade: float) -> Tuple[Tuple[str, Any], ...]:
     eng = get_engine(lang)
     metrics = applicable_metrics(lang, include_legacy)
     headline = headline if headline in formula_options(lang) else LANGUAGES[lang].headline
@@ -606,6 +727,9 @@ def _score_cached(raw: str, lang: str, strip_markdown: bool, include_legacy: boo
             out[f"headline_score_{variant}"] = score
             out[f"difficulty_level_{variant}"] = level
             out[f"difficulty_{variant}"] = label
+            grade = grade_equivalent(headline, score)
+            out[f"headline_grade_{variant}"] = grade
+            out[f"meets_target_{variant}"] = None if grade is None else bool(grade <= target_grade)
             # Median level over the formulas built for this language. LIX/RIX only count
             # where a language has nothing else: their thresholds come from Swedish and
             # overrate languages with long words (e.g. Polish).
@@ -616,18 +740,20 @@ def _score_cached(raw: str, lang: str, strip_markdown: bool, include_legacy: boo
     return tuple(out.items())
 
 def score_text(raw: Any, lang: str, strip_markdown: bool = True, include_legacy: bool = False,
-               headline: Optional[str] = None, ignore_short_sentences: bool = True) -> Dict[str, Any]:
+               headline: Optional[str] = None, ignore_short_sentences: bool = True,
+               target_grade: float = 6) -> Dict[str, Any]:
     """Score one cell. `headline` overrides the language's default headline formula;
-    `ignore_short_sentences` keeps textstat's rule of not counting ≤2-word sentences."""
+    `ignore_short_sentences` keeps textstat's rule of not counting ≤2-word sentences;
+    `target_grade` sets the meets_target_* columns (headline grade ≤ target)."""
     if lang not in LANGUAGES:
         raise ValueError(f"Unsupported language code: {lang!r}")
-    return dict(_score_cached(str(raw), lang, strip_markdown, include_legacy, headline, ignore_short_sentences))
+    return dict(_score_cached(str(raw), lang, strip_markdown, include_legacy, headline,
+                              ignore_short_sentences, target_grade))
 
-HEADLINE_COLS = ["headline_metric",
-                 "headline_score_unprocessed", "difficulty_level_unprocessed", "difficulty_unprocessed",
-                 "consensus_level_unprocessed", "formulas_counted_unprocessed",
-                 "headline_score_processed", "difficulty_level_processed", "difficulty_processed",
-                 "consensus_level_processed", "formulas_counted_processed"]
+HEADLINE_COLS = ["headline_metric"] + [
+    f"{c}_{v}" for v in ("unprocessed", "processed")
+    for c in ("headline_score", "headline_grade", "meets_target", "difficulty_level", "difficulty",
+              "consensus_level", "formulas_counted")]
 
 def ordered_columns(present: List[str], leading: List[str]) -> List[str]:
     """Leading id columns, headline columns, then every metric present —
