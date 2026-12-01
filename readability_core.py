@@ -619,6 +619,24 @@ def formula_options(lang: str) -> List[str]:
     """Metric keys that can serve as the headline for `lang`."""
     return [m.key for m in applicable_metrics(lang) if m.formula]
 
+# The two formulas shown next to the headline in summaries, per language
+_EXTRA_DEFAULTS = {
+    "en": ("flesch_kincaid_grade", "flesch_reading_ease"),
+    "es": ("szigriszt_pazos", "fernandez_huerta"),
+    "de": ("flesch_reading_ease", "wiener_sachtextformel"),
+    "fr": ("lix", "rix"),
+    "it": ("flesch_reading_ease", "flesch_vacca"),
+    "nl": ("brouwer", "lix"),
+    "ru": ("flesch_kincaid_grade", "lix"),
+    "pl": ("fog_pl", "lix"),
+}
+
+def default_extra_metrics(lang: str) -> Tuple[str, ...]:
+    """Up to two formulas to show alongside the headline for `lang`."""
+    options = [k for k in formula_options(lang) if k != LANGUAGES[lang].headline]
+    preferred = [k for k in _EXTRA_DEFAULTS.get(lang, ()) if k in options]
+    return tuple((preferred + [k for k in options if k not in preferred])[:2])
+
 # ----------------- Difficulty levels -----------------
 # Each row: (threshold, level 1–5 where 1 = easiest, label). "higher_is_easier"
 # scales take the first row whose threshold the score reaches; the others the
@@ -695,11 +713,14 @@ def _num(v: Any) -> Any:
 
 @lru_cache(maxsize=20000)
 def _score_cached(raw: str, lang: str, strip_markdown: bool, include_legacy: bool,
-                  headline: Optional[str], ignore_short: bool,
-                  target_grade: float) -> Tuple[Tuple[str, Any], ...]:
+                  headline: Optional[str], ignore_short: bool, target_grade: float,
+                  extras: Optional[Tuple[str, ...]]) -> Tuple[Tuple[str, Any], ...]:
     eng = get_engine(lang)
     metrics = applicable_metrics(lang, include_legacy)
     headline = headline if headline in formula_options(lang) else LANGUAGES[lang].headline
+    if extras is None:
+        extras = default_extra_metrics(lang)
+    extras = tuple(k for k in extras if k in formula_options(lang) and k != headline)[:2]
     out: Dict[str, Any] = {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # textstat warns when a language lacks an easy-word list
@@ -736,24 +757,31 @@ def _score_cached(raw: str, lang: str, strip_markdown: bool, include_legacy: boo
             levels = levels or neutral_levels
             out[f"consensus_level_{variant}"] = statistics.median(levels) if levels else None
             out[f"formulas_counted_{variant}"] = len(levels)
+            for n in (2, 3):
+                key = extras[n - 2] if len(extras) > n - 2 else None
+                out[f"metric{n}_score_{variant}"] = out.get(f"{key}_{variant}") if key else None
     out["headline_metric"] = headline
+    for n in (2, 3):
+        out[f"metric{n}"] = extras[n - 2] if len(extras) > n - 2 else None
     return tuple(out.items())
 
 def score_text(raw: Any, lang: str, strip_markdown: bool = True, include_legacy: bool = False,
                headline: Optional[str] = None, ignore_short_sentences: bool = True,
-               target_grade: float = 6) -> Dict[str, Any]:
+               target_grade: float = 6, extras: Optional[Tuple[str, ...]] = None) -> Dict[str, Any]:
     """Score one cell. `headline` overrides the language's default headline formula;
-    `ignore_short_sentences` keeps textstat's rule of not counting ≤2-word sentences;
-    `target_grade` sets the meets_target_* columns (headline grade ≤ target)."""
+    `extras` (up to two) are copied into metric2 / metric3 next to it, defaulting to
+    default_extra_metrics; `ignore_short_sentences` keeps textstat's rule of not
+    counting ≤2-word sentences; `target_grade` sets the meets_target_* columns."""
     if lang not in LANGUAGES:
         raise ValueError(f"Unsupported language code: {lang!r}")
     return dict(_score_cached(str(raw), lang, strip_markdown, include_legacy, headline,
-                              ignore_short_sentences, target_grade))
+                              ignore_short_sentences, target_grade,
+                              tuple(extras) if extras is not None else None))
 
-HEADLINE_COLS = ["headline_metric"] + [
+HEADLINE_COLS = ["headline_metric", "metric2", "metric3"] + [
     f"{c}_{v}" for v in ("unprocessed", "processed")
-    for c in ("headline_score", "headline_grade", "meets_target", "difficulty_level", "difficulty",
-              "consensus_level", "formulas_counted")]
+    for c in ("headline_score", "metric2_score", "metric3_score", "headline_grade", "meets_target",
+              "difficulty_level", "difficulty", "consensus_level", "formulas_counted")]
 
 def ordered_columns(present: List[str], leading: List[str]) -> List[str]:
     """Leading id columns, headline columns, then every metric present —
@@ -764,3 +792,56 @@ def ordered_columns(present: List[str], leading: List[str]) -> List[str]:
         for k in METRIC_ORDER:
             cols += [c for c in (f"{k}_{variant}", f"{k}_level_{variant}") if c in present]
     return cols
+
+# ----------------- Statistics-ready export -----------------
+_DROP_FROM_EXPORT = {"text_preview", "language_source", "detected_language", "detection_confidence",
+                     "row_index"}
+_GENERIC_NUMBERS = {
+    "headline_score": ("Score of the headline formula for the cell's language", "depends on formula"),
+    "headline_grade": ("US grade equivalent of the headline score", "harder"),
+    "meets_target": ("1 if the headline grade is at or below the target grade, else 0", "easier"),
+    "consensus_level": ("Median 1–5 difficulty level across the language's formulas (1 = easiest)", "harder"),
+}
+
+def numeric_export(results, include_unprocessed: bool = False):
+    """Statistics-ready table: identifier columns, then numbers only — no text, labels
+    or 1–5 levels; booleans as 1/0. One row per scored cell. Metric columns are named
+    by formula (e.g. `sol`, `smog_index`); unprocessed values get a `_raw` suffix."""
+    import pandas as pd
+    ids = [c for c in results.columns
+           if not any(c.endswith(s) for s in ("_processed", "_unprocessed"))
+           and c not in _DROP_FROM_EXPORT and c not in ("headline_metric", "metric2", "metric3")]
+    out = results[ids].rename(columns={"column": "model"}).copy()
+    variants = [("processed", "")] + ([("unprocessed", "_raw")] if include_unprocessed else [])
+    for variant, suffix in variants:
+        for key in list(_GENERIC_NUMBERS) + METRIC_ORDER:
+            col = f"{key}_{variant}"
+            if col in results.columns:
+                values = pd.to_numeric(results[col].map(lambda v: int(v) if isinstance(v, bool) else v),
+                                       errors="coerce")
+                if values.notna().any():
+                    out[key + suffix] = values
+    return out
+
+def export_codebook(columns):
+    """One row per numeric column of numeric_export: what it is, which direction is
+    easier, and where it comes from."""
+    import pandas as pd
+    rows = []
+    for col in columns:
+        key, raw = (col[:-4], True) if col.endswith("_raw") else (col, False)
+        if key in _GENERIC_NUMBERS:
+            desc, direction = _GENERIC_NUMBERS[key]
+            source = ""
+        elif key in METRICS_BY_KEY:
+            m = METRICS_BY_KEY[key]
+            desc = m.label + (" (count)" if not m.formula else "")
+            spec = SCALES.get(m.scale) if m.scale else None
+            direction = ("easier" if spec["higher_is_easier"] else "harder") if spec else \
+                ("easier" if key == "osman" else "")
+            source = REFERENCES.get(key, ("", ""))[0]
+        else:
+            continue
+        rows.append({"column": col, "description": desc + (" — unprocessed text" if raw else ""),
+                     "higher_means": direction, "source": source})
+    return pd.DataFrame(rows)
