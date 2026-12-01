@@ -49,7 +49,8 @@ def score_cells(cells: List[Tuple[Dict[str, Any], str, Any]], opts: Dict[str, An
         metrics = rc.score_text(text, lang["language"], opts["strip_md"], opts["legacy"],
                                 headline=opts["headlines"].get(lang["language"]),
                                 ignore_short_sentences=opts["ignore_short"],
-                                target_grade=opts["target_grade"])
+                                target_grade=opts["target_grade"],
+                                extras=opts["extras"].get(lang["language"]))
         preview = " ".join(str(text).split())
         rows.append({**ids, "text_preview": preview[:80] + ("…" if len(preview) > 80 else ""), **lang, **metrics})
         if bar and (i % 10 == 0 or i == len(cells) - 1):
@@ -73,7 +74,11 @@ def summarize(df: pd.DataFrame, by: List[str]) -> pd.DataFrame:
                 mean_difficulty_level_processed=("difficulty_level_processed", "mean"),
                 mean_consensus_level_processed=("consensus_level_processed", "mean"),
                 mean_grade_processed=("headline_grade_processed", _mean),
-                share_meeting_target_processed=("meets_target_processed", _mean)).reset_index()
+                share_meeting_target_processed=("meets_target_processed", _mean),
+                metric2=("metric2", "first"),
+                mean_metric2_processed=("metric2_score_processed", _mean),
+                metric3=("metric3", "first"),
+                mean_metric3_processed=("metric3_score_processed", _mean)).reset_index()
     out.insert(0, "language_name", out["language"].map(lambda c: rc.LANGUAGES[c].name))
     return out.round(2)
 
@@ -127,6 +132,16 @@ def render_results(key: str, file_stem: str, extra_sheets: Optional[Dict[str, pd
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            key=f"{key}_xlsx")
 
+    st.markdown("**For statistics:** one row per scored cell, identifier columns, then numbers "
+                "only (processed text; true/false as 1/0), with a codebook sheet.")
+    with_raw = st.checkbox("Also include unprocessed values (columns ending in _raw)", value=False,
+                           key=f"{key}_raw")
+    data = rc.numeric_export(df, include_unprocessed=with_raw)
+    st.download_button("⬇️ Statistics-ready Excel (numbers only)",
+                       data=to_excel_bytes({"Data": data, "Codebook": rc.export_codebook(data.columns)}),
+                       file_name=f"{file_stem}_stats.xlsx", key=f"{key}_stats",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
 # ----------------- UI -----------------
 st.set_page_config(page_title="SMOG-lights — multilingual readability", layout="wide")
 st.title("SMOG-lights — multilingual readability (raw vs processed)")
@@ -175,7 +190,10 @@ with st.sidebar:
                "`*_level_*` column (1 = easiest). `consensus_level` is the median across them; "
                "the headline formula below also gets a labelled difficulty band.")
     headlines: Dict[str, str] = {}
-    with st.expander("Headline formula per language"):
+    extras: Dict[str, Tuple[str, ...]] = {}
+    with st.expander("Metrics per language (headline + 2)"):
+        st.caption("The headline and two more formulas appear in the Summary and the "
+                   "'Original + scores' sheet. Every formula is still in the per-cell results.")
         for code in LANG_CODES:
             options = rc.formula_options(code)
             if len(options) > 1:
@@ -183,6 +201,11 @@ with st.sidebar:
                 headlines[code] = st.selectbox(
                     lang_label(code), options, index=options.index(default) if default in options else 0,
                     format_func=lambda k: rc.METRICS_BY_KEY[k].label, key=f"headline_{code}")
+                others = [k for k in options if k != headlines[code]]
+                extras[code] = tuple(st.multiselect(
+                    "Plus", others, default=[k for k in rc.default_extra_metrics(code) if k in others],
+                    max_selections=2, format_func=lambda k: rc.METRICS_BY_KEY[k].label,
+                    key=f"extras_{code}"))
     with st.expander("Formula reference"):
         st.dataframe(pd.DataFrame([
             {"formula": m.label, "column": m.key,
@@ -192,7 +215,8 @@ with st.sidebar:
             for m in rc.METRICS if m.formula]), hide_index=True, width="stretch")
 
 opts = {"mode": mode, "default_lang": default_lang, "strip_md": strip_md, "legacy": legacy,
-        "headlines": headlines, "ignore_short": not count_short, "target_grade": target_grade}
+        "headlines": headlines, "extras": extras, "ignore_short": not count_short,
+        "target_grade": target_grade}
 
 @st.cache_resource(show_spinner="Downloading the English syllable dictionary…")
 def english_dictionary_ready() -> bool:
@@ -257,10 +281,25 @@ with file_tab:
             help="A column holding a language code or name per row (e.g. 'es', 'fr-CA', 'German'). "
                  "Overrides detection for those rows; unrecognised values fall back to the setting in the sidebar.")
 
+        # Short, non-empty columns (prompt style, prompt #, condition…) identify each row
+        others = [c for c in df.columns if c not in sel_cols]
+        short = [c for c in others if df[c].notna().any() and c != lang_col
+                 and df[c].dropna().astype(str).str.len().mean() <= 60]
+        id_cols = st.multiselect(
+            "Identifier columns to keep with each score", options=others, default=short,
+            help="Copied into the results next to every score, e.g. prompt style, prompt #, condition. "
+                 "A `run` column numbers repeated rows with the same identifiers (1, 2, 3…).")
+        fill_down = st.checkbox(
+            "Fill blank identifier cells from the row above", value=True,
+            help="For labels written only on the first row of a group, such as the condition.")
+
         if st.button("Compute metrics for selected columns", type="primary"):
             if not sel_cols:
                 st.warning("Pick at least one column.")
             else:
+                ids_df = df[id_cols].ffill() if fill_down else df[id_cols]
+                run = (ids_df.astype(str).groupby(id_cols, sort=False).cumcount() + 1
+                       if id_cols else None)
                 cells = []
                 for c in sel_cols:
                     series = df[c].fillna("").astype(str)
@@ -268,7 +307,13 @@ with file_tab:
                         if txt.strip():
                             hint = df.at[idx, lang_col] if lang_col is not None else None
                             # row_index: 1-based data row; sheet_row: row number in Excel (header = row 1)
-                            cells.append(({"row_index": int(idx) + 1, "sheet_row": int(idx) + 2, "column": c}, txt, hint))
+                            ids = {"file": up.name, "sheet": sheet or "",
+                                   "row_index": int(idx) + 1, "sheet_row": int(idx) + 2,
+                                   **{str(k): ids_df.at[idx, k] for k in id_cols}}
+                            if run is not None:
+                                ids["run"] = int(run.at[idx])
+                            ids["column"] = c
+                            cells.append((ids, txt, hint))
                 if not cells:
                     st.session_state.pop("file_results", None)
                     st.warning("No non-empty cells in selected columns.")
@@ -282,6 +327,10 @@ with file_tab:
                         for j, (src, suffix) in enumerate([("language", "language"),
                                                            ("headline_metric", "headline metric"),
                                                            ("headline_score_processed", "headline score"),
+                                                           ("metric2", "metric 2"),
+                                                           ("metric2_score_processed", "metric 2 score"),
+                                                           ("metric3", "metric 3"),
+                                                           ("metric3_score_processed", "metric 3 score"),
                                                            ("headline_grade_processed", "grade"),
                                                            ("meets_target_processed", "meets target"),
                                                            ("difficulty_processed", "difficulty"),
